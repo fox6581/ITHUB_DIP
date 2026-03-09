@@ -1,0 +1,64 @@
+"use strict";
+var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
+    var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+    if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+    else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+    return c > 3 && r && Object.defineProperty(target, key, r), r;
+};
+var __metadata = (this && this.__metadata) || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+var __param = (this && this.__param) || function (paramIndex, decorator) {
+    return function (target, key) { decorator(target, key, paramIndex); }
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.CarSpecsService = void 0;
+const common_1 = require("@nestjs/common");
+const typeorm_1 = require("@nestjs/typeorm");
+const typeorm_2 = require("typeorm");
+const car_spec_entity_1 = require("./car-spec.entity");
+let CarSpecsService = class CarSpecsService {
+    carSpecRepository;
+    constructor(carSpecRepository) {
+        this.carSpecRepository = carSpecRepository;
+    }
+    async create(createDto) {
+        const spec = this.carSpecRepository.create(createDto);
+        return await this.carSpecRepository.save(spec);
+    }
+    async findAll() {
+        return await this.carSpecRepository.find({ relations: ["car"] });
+    }
+    async findOne(id) {
+        const spec = await this.carSpecRepository.findOne({
+            where: { id },
+            relations: ["car"],
+        });
+        if (!spec)
+            throw new common_1.NotFoundException(`Spec with ID ${id} not found`);
+        return spec;
+    }
+    async update(id, updateDto) {
+        await this.carSpecRepository.update(id, updateDto);
+        return this.findOne(id);
+    }
+    async remove(id) {
+        const result = await this.carSpecRepository.delete(id);
+        if (result.affected === 0) {
+            throw new common_1.NotFoundException(`Spec with ID ${id} not found`);
+        }
+    }
+    async findByCarId(carId) {
+        return await this.carSpecRepository.find({
+            where: { carId },
+            order: { id: "ASC" },
+        });
+    }
+};
+exports.CarSpecsService = CarSpecsService;
+exports.CarSpecsService = CarSpecsService = __decorate([
+    (0, common_1.Injectable)(),
+    __param(0, (0, typeorm_1.InjectRepository)(car_spec_entity_1.CarSpec)),
+    __metadata("design:paramtypes", [typeorm_2.Repository])
+], CarSpecsService);
+//# sourceMappingURL=car-specs.service.js.map

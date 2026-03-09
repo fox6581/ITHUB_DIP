@@ -1,0 +1,438 @@
+const models = require('../models');
+
+function ImportData(xml, priceList, action) {
+  let categoryCache = {};
+
+  // ======== CATEGORIES ========
+  this.categories = async function () {
+    let cats;
+
+    // === особая обработка для прайса 59 ===
+    if (priceList.id === 59) {
+      cats = xml.find('//categories/category');
+
+      // === 1. Собираем ID категорий, в которых реально есть товары ===
+      const productNodes = xml.find('//products/product');
+      const usedCategoryIds = new Set(
+        productNodes
+          .map(p => (this.elementText(p, 'parent') || '').trim())
+          .filter(id => id !== '')
+      );
+
+      console.log(`[INFO] Найдено категорий с товарами: ${usedCategoryIds.size}`);
+
+      // === 2. Обрабатываем только используемые категории ===
+      for (const category of cats) {
+        let innerId = (this.elementText(category, 'code') || this.elementText(category, 'uid') || '').trim();
+        let categoryName = (this.elementText(category, 'name') || '').trim();
+
+        if (!categoryName) {
+          console.log(`[WARNING] Пропуск категории без имени, innerId: ${innerId}`);
+          continue;
+        }
+
+        // Пропускаем пустые категории
+        if (!usedCategoryIds.has(innerId)) {
+          console.log(`[SKIP] Категория "${categoryName}" (${innerId}) — нет товаров`);
+          continue;
+        }
+
+        const categoryEntity = {
+          innerId,
+          name: categoryName,
+          PriceListId: priceList.id,
+        };
+
+        const entity = await models.ForeignCategory.findOne({
+          where: {
+            innerId: categoryEntity.innerId,
+            PriceListId: priceList.id,
+          },
+        });
+
+        if (entity === null) {
+          const created = await models.ForeignCategory.create(categoryEntity);
+          categoryCache[created.innerId] = created.id;
+          console.log(`[+] Создана категория: ${created.name} (ID ${created.id})`);
+        } else {
+          categoryCache[entity.innerId] = entity.id;
+          console.log(`[=] Категория уже существует: ${entity.name} (ID ${entity.id})`);
+        }
+      }
+    } else {
+      // === стандартная обработка других прайсов ===
+      cats = xml.find('//category');
+
+      for (const category of cats) {
+        const idAttr = category.attr('id');
+        const innerId = idAttr ? idAttr.value() : category.text().trim();
+        const categoryName = category.text().trim();
+
+        if (!categoryName) continue;
+
+        const categoryEntity = {
+          innerId,
+          name: categoryName,
+          PriceListId: priceList.id,
+        };
+
+        const entity = await models.ForeignCategory.findOne({
+          where: {
+            innerId: categoryEntity.innerId,
+            PriceListId: priceList.id,
+          },
+        });
+
+        if (entity === null) {
+          const created = await models.ForeignCategory.create(categoryEntity);
+          categoryCache[created.innerId] = created.id;
+          console.log(`[+] Создана категория: ${created.name} (ID ${created.id})`);
+        } else {
+          categoryCache[entity.innerId] = entity.id;
+          console.log(`[=] Категория уже существует: ${entity.name} (ID ${entity.id})`);
+        }
+      }
+    }
+  };
+
+
+  // ======== OFFERS ========
+  this.offers = async function () {
+    let allOffers = []; // объявляем один раз
+
+    if (priceList.id === 59) {
+      allOffers = xml.find('//products/product');
+    } else {
+      allOffers = xml.find('//offer');
+      if (!allOffers.length) {
+        allOffers = xml.find('//item');
+      }
+    }
+    console.log(`Найдено товаров: ${allOffers.length}`);
+
+    const importedOfferIds = []; // все ID из XML
+    if (priceList.id === 20) {
+      try {
+        console.log('[INFO] Деактивация товаров для прайслиста 20...');
+        await models.sequelize.query(`
+      UPDATE products
+      SET active = 0
+      WHERE article REGEXP '^[0-9]+$'
+        AND CAST(article AS UNSIGNED) BETWEEN 100500 AND 99999999
+    `);
+        console.log('[INFO] Деактивация выполнена.');
+      } catch (err) {
+        console.error('[ERROR] Ошибка при деактивации товаров:', err);
+      }
+    }
+    for (const offer of allOffers) {
+      console.log('DEBUG: Начало итерации цикла for для offer');
+      try {
+        let offerId;
+        if (priceList.id === 59) {
+          offerId = this.elementText(offer, 'code');
+        } else {
+          offerId = offer.attr('id')?.value() || this.elementText(offer, 'id');
+        }
+        // const offerId = offer.attr('id')?.value() || this.elementText(offer, 'id');
+        console.log(`DEBUG: offerId = ${offerId}`);
+        if (!offerId) continue;
+        importedOfferIds.push(offerId);
+
+        const options = offer.find('param').map(el => ({
+          name: el.attr('name')?.value() || '',
+          value: el.text(),
+        }));
+
+        let catId;
+
+        if (priceList.id === 59) {
+          catId = (this.elementText(offer, 'parent') || '').trim();
+        } else {
+          catId = this.elementText(offer, 'categoryId') || this.elementText(offer, 'category');
+        }
+        console.log(`DEBUG: catId (parent) = ${catId}`);
+
+        const ForeignCategoryId = categoryCache[catId] || null;
+
+        if (!ForeignCategoryId) {
+          console.log(`[WARNING] Пропуск товара ${offerId} — категория не найдена`);
+          continue;
+        }
+
+        let description = this.elementText(offer, 'description') || '';
+
+        // Проверяем, что это нужный прайс
+        if (priceList.id === 59) {
+          console.log(`DEBUG: Description для прайса 59 ДО ОЧИСТКИ: "${description}"`);
+
+          // Шаг 0: Удаляем все существующие <br> и лишние пробелы
+          description = description.replace(/<br\s*\/?>/g, ' ') // убираем <br>
+            .replace(/\s+/g, ' ')        // множественные пробелы → один
+            .trim();                     // убираем пробелы в начале/конце
+
+          console.log(`DEBUG: Description для прайса 59 ПОСЛЕ ОЧИСТКИ: "${description}"`);
+
+          // Шаг 1: Вставляем <br> после точек перед словами с заглавной буквы
+          description = description.replace(/\.\s*([А-ЯЁA-Z][^.\s]*)/g, '.<br>$1');
+
+          // Шаг 2: Вставляем <br> перед словами с заглавной буквы, если перед ними нет точки
+          description = description.replace(/(?<!\.)\s+([А-ЯЁA-Z][^.\s]*)/g, '<br>$1');
+
+          // Шаг 3: Убираем лишние пробелы вокруг <br>
+          description = description.replace(/\s*<br\s*\/?>\s*/g, '<br>');
+
+          console.log(`DEBUG: Description для прайса 59 ПОСЛЕ форматирования: "${description}"`);
+        }
+
+        if (priceList.id === 48) {
+          const relevantOptions = options.filter(opt => {
+            const name = opt.name.toLowerCase();
+            // Исключаем нежелательные параметры
+            return !name.includes('бренд') &&
+              !name.includes('артикул') &&
+              !name.includes('дополнительные фотографии') &&
+              !name.includes('общий остаток') &&
+              !name.includes('инструкция');
+          });
+
+          let descriptionParts = [];
+
+          // Обработка оставшихся параметров
+          if (relevantOptions.length > 0) {
+            const filteredText = relevantOptions
+              .map(opt => {
+                // Проверяем, "Преимущество" ли это
+                if (opt.name.startsWith('Преимущество')) {
+                  // Обрабатываем "Преимущество": разбиваем по точке с запятой, добавляем заголовок
+                  const parts = opt.value.split(';').map(part => part.trim()).filter(part => part);
+                  const header = `<h3>${opt.name}</h3>`;
+                  const listItems = parts.map(part => `<p>${part}</p>`).join('');
+                  return `${header}${listItems}`;
+                } else {
+                  // Для остальных параметров форматируем как "Имя параметра: Значение"
+                  // ВАЖНО: используем opt.name и opt.value как есть из XML
+                  return `<p><strong>${opt.name}:</strong> ${opt.value}</p>`;
+                }
+              })
+              .join('');
+            if (filteredText) {
+              descriptionParts.push(filteredText);
+            }
+          }
+
+          // Формируем итоговое описание
+          if (descriptionParts.length > 0) {
+            description = descriptionParts.join('');
+          }
+        }
+        const rawPriceText = this.elementText(offer, 'price'); // Получаем текст цены как есть
+        let isPriceOnRequest = false;
+        if (rawPriceText && rawPriceText.trim().toLowerCase() === 'цена по запросу') {
+          isPriceOnRequest = true;
+          console.log(`[INFO] Цена по запросу для offerId=${offerId}, товар будет недоступен.`);
+        }
+        let name = this.name(offer);
+        let code = this.code(offer); // Получаем code из XML
+        // let article = this.article(offer); 
+        if (priceList.id === 59) {
+          if (code) {
+            name = `${name}`.trim(); // Используем шаблонную строку
+          }
+        }
+        const entity = {
+          name: name,
+          price: this.price(offer),
+          offerId,
+          available: (this.availability(offer) && !isPriceOnRequest) ? 1 : 0,
+          active: (this.availability(offer) && !isPriceOnRequest) ? 1 : 0,
+          categoryId: catId,
+          ForeignCategoryId,
+          vendor: await this.vendor(offer),
+          picture: this.elementText(offer, 'picture'),
+          description: description,
+          code: code,
+        };
+
+        console.log(`Обработка offerId=${entity.offerId} | categoryId=${entity.categoryId}`);
+
+        const oldEntity = await models.ForeignProduct.findOne({
+          where: { offerId: entity.offerId },
+          include: [
+            {
+              model: models.ForeignCategory,
+              where: { PriceListId: priceList.id },
+            },
+          ],
+        });
+
+        if (!oldEntity) {
+          // Новый товар
+          const newEntity = await models.ForeignProduct.create(entity);
+          await this.saveOptions(newEntity.id, options);
+        } else if (action === 'reImport') {
+          await oldEntity.update({ picture: entity.picture });
+          // При полном реимпорте — обновляем всё и активируем, если товар был выключен
+          // await oldEntity.update({
+          //   ...entity,
+          //   available: this.availability(offer) ? 1 : 0,
+          //   active: this.availability(offer) ? 1 : 0,
+          // }
+          // );
+        } else if (action === 'rePhoto') {
+          // При обновлении фото
+          await oldEntity.update({
+            picture: entity.picture,
+          });
+        } else {
+          // Обычное обновление
+          await oldEntity.update({
+            price: entity.price,
+            available: entity.available,
+            code: entity.code,
+            description: entity.description,
+          });
+        }
+      } catch (error) {
+        console.error(`Error processing offer ${offer.attr('id')?.value() || 'unknown'}:`, error);
+      }
+    }
+
+    // ===== После импорта: деактивация отсутствующих товаров =====
+    console.log(`[INFO] Проверка на удалённые товары...`);
+
+    const existingProducts = await models.ForeignProduct.findAll({
+      include: [{
+        model: models.ForeignCategory,
+        where: { PriceListId: priceList.id },
+      }],
+      attributes: ['id', 'offerId'],
+    });
+
+    const deactivatedIds = existingProducts
+      .filter(p => !importedOfferIds.includes(p.offerId))
+      .map(p => p.id);
+
+    if (deactivatedIds.length > 0) {
+      await models.ForeignProduct.update(
+        { available: 0, active: 0 },
+        { where: { id: deactivatedIds } }
+      );
+      console.log(`[INFO] Деактивировано товаров: ${deactivatedIds.length}`);
+    } else {
+      console.log(`[INFO] Все товары присутствуют в прайс-листе — деактивация не требуется`);
+    }
+  };
+
+  this.saveOptions = function (ForeignProductId, options) {
+    const entities = options.map(el => ({ ...el, ForeignProductId }));
+    return models.ForeignProductOptions.bulkCreate(entities);
+  };
+  // ======== HELPERS ========
+  this.vendor = async function (el) {
+    let vendor = el.get('vendor');
+    if (vendor) return vendor.text();
+
+    vendor = this.elementText(el, "param[@name='Бренд']") ||
+      this.elementText(el, "param[@name='Торговая марка']") ||
+      this.elementText(el, "param[@name='Модель']") ||
+      this.elementText(el, 'brand');
+
+    if (vendor) return vendor;
+
+    if (priceList.vendorId) {
+      const entity = await models.vendors.findByPk(priceList.vendorId);
+      return entity ? entity.get('name') : null;
+    }
+
+    return null;
+  };
+
+  this.name = function (el) {
+    let nameNode = el.get('name');
+    let name = nameNode ? nameNode.text() : null;
+    if (!name) name = this.elementText(el, 'param[@name="Название"]');
+
+    if (priceList.nameappfield) {
+      const suffix = this.elementText(el, priceList.nameappfield);
+      name = [name, suffix].filter(Boolean).join(' ');
+    }
+    if (priceList.id === 51) {
+      // Для прайслиста 51 берём имя из <model>
+      name = this.elementText(el, 'model');
+    }
+
+    return name ? name.replace(/<[^>]*>/g, '').trim() : '';
+  };
+
+  this.availability = function (el) {
+    if (priceList.statusfield) {
+      const value = this.elementText(el, priceList.statusfield);
+      if (!value || value === '0') return false;
+      const normalized = value.trim().toLowerCase();
+      const inStockKeywords = ['в наличии', 'есть в наличии', 'доступно', 'в наличии на складе', 'true'];
+      if (inStockKeywords.some(word => normalized.includes(word))) return true;
+      const match = value.match(/\d+/);
+      if (match) return parseInt(match[0], 10) > 0;
+      return false;
+    }
+
+    const availableAttr = el.attr('available');
+    return availableAttr && availableAttr.value().trim().toLowerCase() === 'true';
+  };
+
+  this.price = function (el) {
+    let price = 0;
+    if (priceList.pricefield) {
+      price = this.getNum(this.elementText(el, priceList.pricefield));
+      if (priceList.mainpriceaddfield && price > 0) {
+        price += (price / 100) * parseFloat(priceList.mainpriceaddfield);
+      }
+    }
+
+    if (priceList.pricefield2 && price === 0) {
+      price = this.getNum(this.elementText(el, priceList.pricefield2));
+      if (priceList.mainpriceaddfield2 && price > 0) {
+        price += (price / 100) * parseFloat(priceList.mainpriceaddfield2);
+      }
+    }
+
+    if (price === 0) {
+      price = this.getNum(this.elementText(el, 'price'));
+      if (price && priceList.mainpriceaddfield && !priceList.pricefield) {
+        price += (price / 100) * parseFloat(priceList.mainpriceaddfield);
+      }
+    }
+
+    if (priceList.ifexist && this.elementText(el, priceList.ifexist)) {
+      price += (price / 100) * parseFloat(priceList.ifexistpriceaddfield2);
+    }
+
+    return price;
+  };
+
+  this.getNum = function (num) {
+    const data = parseInt(num);
+    return isNaN(data) ? 0 : data;
+  };
+
+  this.code = function (el) {
+
+    if (priceList.id === 59) {
+      return this.elementText(el, 'code')
+    } else {
+      return this.elementText(el, 'vendorCode') ||
+        this.elementText(el, 'article') ||
+        this.elementText(el, 'param[@name="Артикул"]') ||
+        this.elementText(el, 'item') ||
+        this.elementText(el, 'model') || '';
+    }
+
+  };
+  this.elementText = function (el, name) {
+    const found = el.find(name)[0];
+    return found ? found.text() : null;
+  };
+}
+
+module.exports = ImportData;
